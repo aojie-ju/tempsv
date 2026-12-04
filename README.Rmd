@@ -1,0 +1,261 @@
+<!-- README.md is generated from README.Rmd by knitr::knit(); edit README.Rmd. -->
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.path = "man/figures/README-", dpi = 110)
+pkgload::load_all(".", quiet = TRUE)
+read_era5 <- function(city, end) {
+  d <- read.csv(file.path("local/data", paste0(city, "-era5-daily-1980-2025.csv")))
+  d$date <- as.Date(d$date)
+  d[d$date <= as.Date(end), ]
+}
+fmt <- function(x) {
+  unname(vapply(x, function(v) if (abs(v) < 1e-3) formatC(v, format = "e", digits = 2) else formatC(v, format = "f", digits = 3), ""))
+}
+```
+
+# tempsv
+
+[![R-CMD-check](https://github.com/aojie-ju/tempsv/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/aojie-ju/tempsv/actions/workflows/R-CMD-check.yaml)
+
+tempsv fits the stochastic volatility model for daily temperature of
+Alfonsi and Vadillo (2024) in R. It implements the paper's conditional
+least squares estimators, downloads ERA5 temperatures from the Open-Meteo
+API, and simulates the model. The simulated paths are the input for pricing
+temperature derivatives such as heating degree day contracts.
+
+## The model
+
+Daily temperature is a seasonal mean plus a deviation that decays back to it,
+and the variance of the deviation's shocks is itself random:
+
+$$T_t = s(t) + \tilde T_t, \qquad d\tilde T_t = -\kappa\,\tilde T_t\,dt + \sqrt{\zeta_t}\,\big(\rho\,dW_t + \sqrt{1-\rho^2}\,dZ_t\big),$$
+
+$$d\zeta_t = -K\big(\zeta_t - \sigma^2(t)\big)\,dt + \eta\sqrt{\zeta_t}\,dW_t,$$
+
+where $s(t) = \alpha_0 + \beta_0 t + \alpha_1 \sin(\xi t) + \beta_1 \cos(\xi t)$,
+$\sigma^2(t) = \gamma_0 + \sum_{k=1}^{2} \big(\gamma_k \sin(k\xi t) + \delta_k \cos(k\xi t)\big)$,
+$\xi = 2\pi/365$, and $t$ counts days.
+
+| Parameter | Meaning |
+|---|---|
+| $\alpha_0, \beta_0$ | level and warming trend (°C per day) of the seasonal mean |
+| $\alpha_1, \beta_1$ | annual cycle of the seasonal mean |
+| $\kappa$ | speed at which temperature returns to its seasonal mean (per day) |
+| $\gamma_0, \gamma_k, \delta_k$ | level and seasonal cycle that the variance returns to (°C²) |
+| $K$ | speed at which the variance returns to that level (per day) |
+| $\eta^2$ | volatility of the variance |
+| $\rho$ | correlation between temperature and variance shocks |
+
+## Installation
+
+```r
+# install.packages("remotes")
+remotes::install_github("aojie-ju/tempsv")
+```
+
+## Example: Brussels
+
+`fetch_era5_daily()` downloads daily ERA5 temperatures for a location. Here
+it uses the coordinates of Brussels National airport, the station in the
+paper. Forty-one years take about two minutes, because the free API allows
+600 calls a minute and counts each two weeks of data as one call.
+
+```{r fetch, eval = FALSE}
+library(tempsv)
+raw <- fetch_era5_daily(50.90, 4.53, "1980-01-01", "2020-12-31", timezone = "Europe/Brussels")
+```
+
+```{r load-brussels, include = FALSE}
+raw <- read_era5("brussels", "2020-12-31")
+```
+
+`prepare_daily()` takes the daily temperature as the average of the daily
+maximum and minimum, removes 29 February so that every year has 365 days, and
+counts days from 0. `fit_model_m()` runs the five estimation steps of the
+paper's section 2.1.
+
+```{r fit}
+daily <- prepare_daily(raw)
+fit <- fit_model_m(daily, Q = 10)
+fit
+```
+
+`simulate_model_m()` draws paths from the fitted model. The example
+simulates January 2021, which the fit has not seen, and compares the
+simulated heating degree days (the sum of $\max(18 - T, 0)$ over the month)
+with the ERA5 value.
+
+```{r simulate}
+set.seed(1)
+sim <- simulate_model_m(coef(fit), n_days = 31, n_paths = 10000,
+                        t0 = max(daily$t), temp0 = tail(daily$temp, 1))
+hdd <- colSums(pmax(18 - sim$temp[-1, ], 0))
+quantile(hdd, c(0.05, 0.5, 0.95))
+```
+
+```{r jan2021, include = FALSE}
+jan <- read_era5("brussels", "2021-01-31")
+jan <- jan[jan$date >= as.Date("2021-01-01"), ]
+hdd_obs <- sum(pmax(18 - (jan$tmax + jan$tmin) / 2, 0))
+```
+
+The observed value for January 2021 was `r round(hdd_obs)` degree days,
+higher than `r round(100 * mean(hdd <= hdd_obs))`% of the simulated values.
+
+## Results
+
+```{r results, include = FALSE}
+paper <- c(alpha0 = 9.746, beta0 = 0.00012, alpha1 = -3.467, beta1 = -6.761, kappa = 0.195,
+           gamma0 = 4.490, gamma1 = 0.266, gamma2 = -0.337, delta1 = 0.298, delta2 = 0.431,
+           K = 0.255, eta2 = 0.713, rho = -0.014)
+tokyo <- fit_model_m(prepare_daily(read_era5("tokyo", "2020-12-31")), Q = 10)
+tab <- data.frame(
+  Parameter = names(paper),
+  `Brussels, paper (station)` = fmt(paper),
+  `Brussels, ERA5` = fmt(coef(fit)),
+  `Tokyo, ERA5` = fmt(coef(tokyo)),
+  check.names = FALSE
+)
+amp <- function(p) sqrt(p[["alpha1"]]^2 + p[["beta1"]]^2)
+```
+
+Estimates for 1980–2020 with $Q = 10$. The paper's Brussels estimates (its
+Tables 2, 3, 5 and 6) come from airport station data supplied by Speedwell;
+the ERA5 values are averages over a grid cell about 28 km wide.
+
+```{r table, echo = FALSE}
+knitr::kable(tab, format = "pipe", align = "lrrr")
+```
+
+For Brussels the temperature parameters agree closely. The mean reversion
+$\kappa$ is `r sprintf("%.3f", coef(fit)[["kappa"]])` against
+`r paper[["kappa"]]`, the warming trend is
+`r sprintf("%.2f", coef(fit)[["beta0"]] * 3650)` °C per decade against
+`r sprintf("%.2f", paper[["beta0"]] * 3650)`, and the amplitude of the annual
+cycle is `r sprintf("%.2f", amp(coef(fit)))` °C against
+`r sprintf("%.2f", amp(paper))`. The timing of the cycle differs (see the
+notes below). The variance parameters have the paper's signs and magnitudes
+but larger $K$ and $\eta^2$; these are the parameters the paper finds hardest
+to estimate, because the variance is not observed. Tokyo's temperature
+returns to its seasonal mean faster than Brussels' ($\kappa$ of
+`r sprintf("%.2f", coef(tokyo)[["kappa"]])` against
+`r sprintf("%.2f", coef(fit)[["kappa"]])`), and its variance has a stronger
+annual cycle.
+
+The realized variance over each 10-day block (points) and the fitted
+seasonal level $\sigma^2(t)$ (line), by day of the year:
+
+```{r variance, echo = FALSE, fig.width = 8.5, fig.height = 3.4}
+op <- par(mfrow = c(1, 2), mar = c(4, 4.2, 2, 0.5), cex = 0.85)
+for (city in list(list("Brussels", fit), list("Tokyo", tokyo))) {
+  f <- city[[2]]
+  rv <- f$realized_variance
+  doy <- (rv$t + 5) %% 365
+  plot(doy, rv$zeta_hat, pch = 16, cex = 0.35, col = grDevices::rgb(0.45, 0.45, 0.45, 0.35),
+       xlab = "Day of year", ylab = "Variance of daily shocks (°C²)", main = city[[1]],
+       ylim = c(0, stats::quantile(rv$zeta_hat, 0.99)), xaxs = "i")
+  days <- 0:364
+  lines(days, seasonal_variance(coef(f), days), lwd = 2.5, col = "#1f5aa6")
+}
+par(op)
+```
+
+## How the estimates are checked
+
+The tests in `tests/testthat` check each step separately:
+
+* The closed forms behind the estimators (the conditional mean, variance and
+  covariance of the model over one step) agree with numerical integration of
+  their definitions to a relative error below $10^{-8}$.
+* When the variance is observed directly in a simulation, the estimators
+  recover all thirteen parameters within sampling error.
+* With the realized variance, the estimates of $K$ reproduce the paper's
+  simulation study (its section 2.2.3):
+
+```{r robust, include = FALSE}
+p0 <- paper
+p0[c("gamma1", "gamma2", "delta1", "delta2", "rho")] <- 0
+set.seed(3)
+sim0 <- simulate_model_m(p0, n_days = 365 * 41, n_paths = 40)
+fits0 <- lapply(1:40, function(j) fit_temperature(as.data.frame(sim0, path = j)))
+qs <- c(2, 5, 10)
+est0 <- sapply(qs, function(Q) {
+  e <- sapply(fits0, function(tf) {
+    rv <- realized_variance(tf, Q)
+    vf <- fit_volatility(rv)
+    c(vf$coefficients[["K"]], fit_eta2(rv, vf))
+  })
+  apply(e, 1, median)
+})
+robust <- data.frame(
+  Q = qs,
+  `K, paper` = c(1.042, 0.401, 0.228),
+  `K, tempsv` = sprintf("%.3f", est0[1, ]),
+  `eta2, paper` = c(10.652, 1.921, 0.599),
+  `eta2, tempsv` = sprintf("%.3f", est0[2, ]),
+  check.names = FALSE
+)
+```
+
+```{r robust-table, echo = FALSE}
+knitr::kable(robust, format = "pipe", align = "rrrrr")
+```
+
+Each row is the median over 40 simulated 41-year series with Brussels
+parameters (true $K = 0.255$, $\eta^2 = 0.713$). Noise in the realized
+variance pushes both estimates up when $Q$ is small, and averaging over the
+block pulls them down when $Q$ is large. For $\eta^2$ this implementation
+gives about 1.4 times the paper's values at every $Q$. Its estimator matches
+the closed form and recovers $\eta^2$ when the variance is observed, and the
+paper's code is not public, so the source of the gap is open.
+
+Run the tests with `testthat::test_local()` or `devtools::test()`.
+
+## Notes on the implementation
+
+* **Daily temperature.** The default is $(T_{max} + T_{min})/2$ in local time,
+  the definition in the paper and in temperature derivative contracts;
+  `prepare_daily(temperature = "mean")` uses the mean of the hourly values.
+* **Time index.** After 29 February is removed, $t$ counts observations, so
+  each year has exactly 365 steps and the annual cycle stays aligned with the
+  calendar. Counting calendar days instead lets the cycle drift by a day in
+  every leap year: on Brussels 1980–2020 the coldest point of $s(t)$ moves
+  from about 20 January to about 26 January, near the paper's 28 January.
+* **Covariance weights.** In the paper's eq. (49), the term $\phi''_0$
+  inside the brackets $(A''_k - \phi''_0)$ must not include the factor
+  $\eta$ used in its definition; the closed form here follows the integral
+  and is tested against it.
+* **Simulation.** `simulate_model_m()` uses the paper's second-order scheme
+  (its eq. 28), which needs $K\sigma^2(t) \ge \eta^2/4$.
+
+The changes from my original 2025 scripts are listed in [NEWS.md](NEWS.md).
+
+## Background
+
+This package grew out of my part of a five-person team project on pricing
+weather derivatives at the Illinois Risk Lab (IRisk Lab), University of
+Illinois, in spring 2025 (instructor: Prof. Tolulope Fadina). I wrote the
+model calibration in R Markdown then and ran it for all 13 cities in the
+team's report; this package rewrites it as tested functions and corrects the
+errors listed in NEWS.md. The team's report and pricing work are not part of
+this repository.
+
+## Data
+
+Temperatures are ERA5 reanalysis data (Hersbach et al., 2023) from the
+Copernicus Climate Change Service, served by the Open-Meteo Historical
+Weather API (Zippenfenig, 2023) under the CC BY 4.0 licence. The free API is
+for non-commercial use. The repository contains no data.
+
+## References
+
+Alfonsi, A. and Vadillo, N. (2024). A stochastic volatility model for the
+valuation of temperature derivatives. *IMA Journal of Management
+Mathematics*. Preprint: [arXiv:2209.05918](https://doi.org/10.48550/arXiv.2209.05918).
+
+Hersbach, H., Bell, B., Berrisford, P., et al. (2023). ERA5 hourly data on
+single levels from 1940 to present. ECMWF, Copernicus Climate Change Service.
+<https://doi.org/10.24381/cds.adbb2d47>
+
+Zippenfenig, P. (2023). Open-Meteo.com Weather API. Zenodo.
+<https://doi.org/10.5281/zenodo.7970649>

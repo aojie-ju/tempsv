@@ -1,0 +1,6 @@
+local/
+.Rproj.user/
+.Rhistory
+.RData
+*.Rcheck/
+tempsv_*.tar.gz

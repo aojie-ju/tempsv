@@ -1,0 +1,7 @@
+^local$
+^README\.Rmd$
+^LICENSE\.md$
+^\.gitattributes$
+^\.Rproj\.user$
+^.*\.Rproj$
+^\.github$
